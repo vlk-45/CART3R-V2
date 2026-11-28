@@ -1,11 +1,10 @@
 -- CART3R V2 - Chargeur principal distant
--- Ce fichier central recupere les composants du depot GitHub, les compile,
--- puis les initialise dans l'ordre des dependances.
--- Depot : https://github.com/vlk-45/CART3R-V2
+-- Charge les composants publies dans le depot GitHub CART3R-V2.
+-- Les modules actuellement references sont : interface, gestionnaires,
+-- diagnostics, informations de session et preferences.
 
 local BASE_URL = "https://raw.githubusercontent.com/vlk-45/CART3R-V2/refs/heads/main/"
 
--- Registre central : toutes les branches de CART3R sont referencees ici.
 local SOURCES = {
     Interface       = BASE_URL .. "Library/Interface.lua",
     ModuleManager   = BASE_URL .. "Core/ModuleManager.lua",
@@ -25,29 +24,26 @@ local function loadRemoteModule(name, url)
     assert(type(loadstring) == "function", "loadstring n'est pas disponible dans cet environnement.")
 
     log("Telechargement de " .. name .. "...")
-    local ok, source = pcall(function()
+    local requestOk, source = pcall(function()
         return game:HttpGet(url)
     end)
-    assert(ok, "Echec HTTP pour " .. name .. " : " .. tostring(source))
+    assert(requestOk, "Echec HTTP pour " .. name .. " : " .. tostring(source))
     assert(type(source) == "string" and #source > 0, "Source vide pour " .. name)
 
     local compiler, compileError = loadstring(source, "@CART3R/" .. name)
     assert(type(compiler) == "function", "Compilation impossible pour " .. name .. " : " .. tostring(compileError))
 
-    local ran, result = pcall(compiler)
-    assert(ran, "Erreur pendant le chargement de " .. name .. " : " .. tostring(result))
+    local runOk, result = pcall(compiler)
+    assert(runOk, "Erreur d'execution pendant le chargement de " .. name .. " : " .. tostring(result))
     assert(type(result) == "table", name .. " doit retourner une table Lua.")
 
     log(name .. " charge.")
     return result
 end
 
-local function safeCall(object, methodName)
-    if object and type(object[methodName]) == "function" then
-        pcall(function()
-            object[methodName](object)
-        end)
-    end
+local function assertMethod(object, methodName, label)
+    assert(type(object) == "table", label .. " n'a pas retourne une table.")
+    assert(type(object[methodName]) == "function", label .. " ne fournit pas la methode " .. methodName .. "().")
 end
 
 local interface
@@ -56,18 +52,31 @@ local configManager
 local settingsManager
 local started = false
 
+local function safeDestroy(object, methodName)
+    if object and type(object[methodName]) == "function" then
+        local ok, err = pcall(function()
+            object[methodName](object)
+        end)
+        if not ok then
+            warn("[CART3R V2] Nettoyage " .. methodName .. " : " .. tostring(err))
+        end
+    end
+end
+
 local function shutdown()
-    if not started then return end
+    if not started then
+        return
+    end
     started = false
-    safeCall(moduleManager, "DestroyAll")
-    safeCall(settingsManager, "Destroy")
-    safeCall(configManager, "Destroy")
-    safeCall(interface, "Destroy")
+    safeDestroy(moduleManager, "DestroyAll")
+    safeDestroy(settingsManager, "Destroy")
+    safeDestroy(configManager, "Destroy")
+    safeDestroy(interface, "Destroy")
     log("Arret effectue.")
 end
 
 local ok, err = xpcall(function()
-    -- 1. Telecharger les composants dans l'ordre de leurs dependances.
+    -- 1. Charger tous les fichiers distants.
     local Interface = loadRemoteModule("Interface", SOURCES.Interface)
     local ModuleManager = loadRemoteModule("ModuleManager", SOURCES.ModuleManager)
     local ConfigManager = loadRemoteModule("ConfigManager", SOURCES.ConfigManager)
@@ -76,7 +85,13 @@ local ok, err = xpcall(function()
     local SessionInfo = loadRemoteModule("SessionInfo", SOURCES.SessionInfo)
     local Preferences = loadRemoteModule("Preferences", SOURCES.Preferences)
 
-    -- 2. Construire les gestionnaires centraux.
+    -- 2. Verifier les points d'entree attendus.
+    assertMethod(Interface, "new", "Interface")
+    assertMethod(ModuleManager, "new", "ModuleManager")
+    assertMethod(ConfigManager, "new", "ConfigManager")
+    assertMethod(SettingsManager, "new", "SettingsManager")
+
+    -- 3. Construire la configuration et les parametres.
     configManager = ConfigManager.new({
         Name = "Default",
         Defaults = {},
@@ -93,35 +108,21 @@ local ok, err = xpcall(function()
         },
         Validators = {
             Notifications = function(value)
-                return type(value) == "boolean", "Notifications doit etre un booleen."
+                if type(value) == "boolean" then
+                    return true, value
+                end
+                return false, "Notifications doit etre un booleen."
             end,
             ToggleKey = function(value)
                 local allowed = { RightShift = true, F4 = true, F6 = true, F8 = true }
-                return allowed[value] == true, "Touche non autorisee."
+                if allowed[value] then
+                    return true, value
+                end
+                return false, "Touche non autorisee."
             end,
         },
     })
 
     local Players = game:GetService("Players")
     local player = Players.LocalPlayer
-    assert(player, "Joueur local introuvable : lance CART3R depuis un contexte client.")
-
-    interface = Interface.new({
-        Title = "CART3R V2",
-        ToggleKey = Enum.KeyCode[settingsManager:Get("ToggleKey", "RightShift")],
-    })
-
-    local context = {
-        Interface = interface,
-        Config = configManager,
-        Settings = settingsManager,
-        Player = player,
-        Root = nil,
-    }
-
-    moduleManager = ModuleManager.new(context)
-
-    -- 3. Enregistrer, initialiser puis activer les modules fonctionnels.
-    moduleManager:Register("Diagnostics", Diagnostics)
-    moduleManager:Register("SessionInfo", SessionInfo)
-    moduleManager:Register("Preferences", Preferences)
+    assert(player, "Joueur local introuvable : le chargeur doit etre lance dans un contexte client.")
