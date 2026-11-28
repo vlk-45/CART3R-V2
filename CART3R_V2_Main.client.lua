@@ -1,40 +1,52 @@
--- CART3R V2 - Lanceur principal (LocalScript)
--- A utiliser uniquement dans une experience Roblox que tu possedes
--- ou pour laquelle tu as une autorisation de test.
---
--- Arborescence attendue sous le meme dossier que ce LocalScript :
---   Core/ModuleManager.lua
---   Core/ConfigManager.lua
---   Core/SettingsManager.lua
---   Library/Interface.lua
---   Modules/Diagnostics.lua
---   Modules/SessionInfo.lua
---   Modules/Preferences.lua
---
--- Place le dossier CART3R_V2 dans StarterPlayer > StarterPlayerScripts,
--- avec les sous-dossiers ci-dessus et ce LocalScript a sa racine.
+-- CART3R V2 - Chargeur principal distant
+-- Ce fichier central recupere les composants du depot GitHub, les compile,
+-- puis les initialise dans l'ordre des dependances.
+-- Depot : https://github.com/vlk-45/CART3R-V2
 
-local root = script.Parent
+local BASE_URL = "https://raw.githubusercontent.com/vlk-45/CART3R-V2/refs/heads/main/"
 
-local function requireModule(folderName, moduleName)
-    local folder = root:WaitForChild(folderName, 10)
-    assert(folder, "Dossier introuvable : " .. folderName)
+-- Registre central : toutes les branches de CART3R sont referencees ici.
+local SOURCES = {
+    Interface       = BASE_URL .. "Library/Interface.lua",
+    ModuleManager   = BASE_URL .. "Core/ModuleManager.lua",
+    ConfigManager   = BASE_URL .. "Core/ConfigManager.lua",
+    SettingsManager = BASE_URL .. "Core/SettingsManager.lua",
+    Diagnostics     = BASE_URL .. "Modules/Diagnostics.lua",
+    SessionInfo     = BASE_URL .. "Modules/SessionInfo.lua",
+    Preferences     = BASE_URL .. "Modules/Preferences.lua",
+}
 
-    local moduleScript = folder:WaitForChild(moduleName, 10)
-    assert(moduleScript and moduleScript:IsA("ModuleScript"),
-        "ModuleScript introuvable : " .. folderName .. "/" .. moduleName)
-
-    return require(moduleScript)
+local function log(message)
+    print("[CART3R V2] " .. tostring(message))
 end
 
-local function safeDestroy(object, methodName)
+local function loadRemoteModule(name, url)
+    assert(type(game.HttpGet) == "function", "game:HttpGet n'est pas disponible dans cet environnement.")
+    assert(type(loadstring) == "function", "loadstring n'est pas disponible dans cet environnement.")
+
+    log("Telechargement de " .. name .. "...")
+    local ok, source = pcall(function()
+        return game:HttpGet(url)
+    end)
+    assert(ok, "Echec HTTP pour " .. name .. " : " .. tostring(source))
+    assert(type(source) == "string" and #source > 0, "Source vide pour " .. name)
+
+    local compiler, compileError = loadstring(source, "@CART3R/" .. name)
+    assert(type(compiler) == "function", "Compilation impossible pour " .. name .. " : " .. tostring(compileError))
+
+    local ran, result = pcall(compiler)
+    assert(ran, "Erreur pendant le chargement de " .. name .. " : " .. tostring(result))
+    assert(type(result) == "table", name .. " doit retourner une table Lua.")
+
+    log(name .. " charge.")
+    return result
+end
+
+local function safeCall(object, methodName)
     if object and type(object[methodName]) == "function" then
-        local ok, err = pcall(function()
+        pcall(function()
             object[methodName](object)
         end)
-        if not ok then
-            warn("[CART3R] Nettoyage impossible (" .. methodName .. ") : " .. tostring(err))
-        end
     end
 end
 
@@ -42,25 +54,29 @@ local interface
 local moduleManager
 local configManager
 local settingsManager
-local shuttingDown = false
+local started = false
 
 local function shutdown()
-    if shuttingDown then return end
-    shuttingDown = true
-
-    safeDestroy(moduleManager, "DestroyAll")
-    safeDestroy(settingsManager, "Destroy")
-    safeDestroy(configManager, "Destroy")
-    safeDestroy(interface, "Destroy")
+    if not started then return end
+    started = false
+    safeCall(moduleManager, "DestroyAll")
+    safeCall(settingsManager, "Destroy")
+    safeCall(configManager, "Destroy")
+    safeCall(interface, "Destroy")
+    log("Arret effectue.")
 end
 
 local ok, err = xpcall(function()
-    -- Bibliotheque graphique et gestionnaires centraux.
-    local Interface = requireModule("Library", "Interface")
-    local ModuleManager = requireModule("Core", "ModuleManager")
-    local ConfigManager = requireModule("Core", "ConfigManager")
-    local SettingsManager = requireModule("Core", "SettingsManager")
+    -- 1. Telecharger les composants dans l'ordre de leurs dependances.
+    local Interface = loadRemoteModule("Interface", SOURCES.Interface)
+    local ModuleManager = loadRemoteModule("ModuleManager", SOURCES.ModuleManager)
+    local ConfigManager = loadRemoteModule("ConfigManager", SOURCES.ConfigManager)
+    local SettingsManager = loadRemoteModule("SettingsManager", SOURCES.SettingsManager)
+    local Diagnostics = loadRemoteModule("Diagnostics", SOURCES.Diagnostics)
+    local SessionInfo = loadRemoteModule("SessionInfo", SOURCES.SessionInfo)
+    local Preferences = loadRemoteModule("Preferences", SOURCES.Preferences)
 
+    -- 2. Construire les gestionnaires centraux.
     configManager = ConfigManager.new({
         Name = "Default",
         Defaults = {},
@@ -86,6 +102,10 @@ local ok, err = xpcall(function()
         },
     })
 
+    local Players = game:GetService("Players")
+    local player = Players.LocalPlayer
+    assert(player, "Joueur local introuvable : lance CART3R depuis un contexte client.")
+
     interface = Interface.new({
         Title = "CART3R V2",
         ToggleKey = Enum.KeyCode[settingsManager:Get("ToggleKey", "RightShift")],
@@ -95,45 +115,13 @@ local ok, err = xpcall(function()
         Interface = interface,
         Config = configManager,
         Settings = settingsManager,
-        Player = game:GetService("Players").LocalPlayer,
-        Root = root,
+        Player = player,
+        Root = nil,
     }
 
     moduleManager = ModuleManager.new(context)
 
-    -- Enregistrement des modules locaux.
-    moduleManager:Register("Diagnostics", requireModule("Modules", "Diagnostics"))
-    moduleManager:Register("SessionInfo", requireModule("Modules", "SessionInfo"))
-    moduleManager:Register("Preferences", requireModule("Modules", "Preferences"))
-
-    -- Chaque module construit ses pages pendant Init().
-    local loadResults = moduleManager:LoadAll()
-    for moduleName, result in pairs(loadResults) do
-        if not result.Success then
-            warn("[CART3R] " .. moduleName .. " non initialise : " .. tostring(result.Error))
-        end
-    end
-
-    -- Activation des modules de base.
-    for _, moduleName in ipairs({ "Diagnostics", "SessionInfo", "Preferences" }) do
-        local enabled, enableError = moduleManager:Enable(moduleName)
-        if not enabled then
-            warn("[CART3R] " .. moduleName .. " non active : " .. tostring(enableError))
-        end
-    end
-
-    -- Page de controle avec un interrupteur par module.
-    moduleManager:CreateInterfacePage(interface, "Modules")
-
-    interface:Notify("CART3R V2 est initialise.", 4)
-    print("[CART3R] Initialisation terminee. Touche d'affichage : " .. settingsManager:Get("ToggleKey", "RightShift"))
-end, debug.traceback)
-
-if not ok then
-    warn("[CART3R] Erreur au demarrage :\n" .. tostring(err))
-    shutdown()
-    return
-end
-
--- Nettoyage si le LocalScript est retire de l'experience.
-script.Destroying:Connect(shutdown)
+    -- 3. Enregistrer, initialiser puis activer les modules fonctionnels.
+    moduleManager:Register("Diagnostics", Diagnostics)
+    moduleManager:Register("SessionInfo", SessionInfo)
+    moduleManager:Register("Preferences", Preferences)
